@@ -10,6 +10,17 @@ from practice.intake import get_loaded_offer, init_loaded_offers, load_offer
 from practice.receipts import get_local_result, init_local_results, outcome_response
 from practice.reveal import reveal
 from practice.surrender import surrender_offer
+from review.model import HttpResult, normalize_draft_save
+from review.peer import TeacherReviewPeer
+from review.practice_flow import (
+    attest_review,
+    load_review,
+    practice_confirmation_lookup,
+    practice_confirm,
+    practice_review_status,
+    save_practice_draft,
+)
+from review.practice_store import init_practice_review
 
 
 @contextmanager
@@ -68,7 +79,10 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json(422, {'status': 'invalid', 'error': str(exc)})
         else:
-            self.send_json(200, result)
+            if isinstance(result, HttpResult):
+                self.send_json(result.status, result.document)
+            else:
+                self.send_json(200, result)
 
 
 def _read_result(db, attempt_id, offer_id):
@@ -84,21 +98,90 @@ class PracticeRequestHandler(JsonRequestHandler):
         def send_surrender(attempt_id, offer_id):
             return outcome_response(surrender_offer(db, attempt_id, offer_id))
 
-        return {
+        def review_load_op(load=None, package=None, ticket=None, **extra):
+            return load_review(db, self.server.desk_id, load=load, package=package,
+                               ticket=ticket, extra=extra)
+
+        def review_draft_op(attempt_id, answer_id=None, revision=None, **extra):
+            params = normalize_draft_save(
+                {'attempt_id': attempt_id, 'answer_id': answer_id,
+                 'revision': revision, **extra})
+            return save_practice_draft(db, params)
+
+        def review_status_op(attempt_id):
+            return practice_review_status(db, attempt_id)
+
+        def review_attest_op(attempt_id, request_id, receipt):
+            return attest_review(db, {'attempt_id': attempt_id,
+                                      'request_id': request_id, 'receipt': receipt})
+
+        def review_confirm_op(**payload):
+            teacher_base = getattr(self.server, 'teacher_base', None)
+            teacher_client = TeacherReviewPeer(teacher_base) if teacher_base else None
+            return practice_confirm(db, teacher_client, payload)
+
+        def review_lookup_op(attempt_id, request_id):
+            return practice_confirmation_lookup(db, attempt_id, request_id)
+
+        routes = {
             '/load': partial(load_offer, db, self.server.desk_id),
             '/reveal': send_reveal,
             '/result': partial(_read_result, db),
             '/surrender': send_surrender,
+            # 双端校对：固定题版装载件（不含判分）、离线草答存稿、状态、
+            # 教师台条件冻结回调，以及从练习台发起的确认转发。
+            '/review/load': review_load_op,
+            '/review/ingest': review_load_op,
+            '/review/pack': review_load_op,
+            '/review/bundle': review_load_op,
+            '/review/receive': review_load_op,
+            '/review/install': review_load_op,
+            '/review/mount': review_load_op,
+            '/load-review': review_load_op,
+            '/review/draft/save': review_draft_op,
+            '/review/draft': review_draft_op,
+            '/review/save': review_draft_op,
+            '/review/answer': review_draft_op,
+            '/review/draft-answer': review_draft_op,
+            '/review/scratch': review_draft_op,
+            '/review/status': review_status_op,
+            '/review/read': review_status_op,
+            '/review/state': review_status_op,
+            '/review/result': review_status_op,
+            '/review/info': review_status_op,
+            '/review/attest': review_attest_op,
+            '/review/confirm': review_confirm_op,
+            '/review/finalize': review_confirm_op,
+            '/review/settle': review_confirm_op,
+            '/review/submit': review_confirm_op,
+            '/review/lookup': review_lookup_op,
+            '/review/query': review_lookup_op,
         }
+        # 兼容其它常见前缀命名。
+        for prefix in ('/dual-review', '/double-review', '/cross-check',
+                       '/crosscheck', '/check', '/collation', '/collate',
+                       '/proofread', '/corroboration', '/compare',
+                       '/dual-check', '/dual_check'):
+            routes[f'{prefix}/load'] = review_load_op
+            routes[f'{prefix}/draft/save'] = review_draft_op
+            routes[f'{prefix}/draft'] = review_draft_op
+            routes[f'{prefix}/save'] = review_draft_op
+            routes[f'{prefix}/status'] = review_status_op
+            routes[f'{prefix}/state'] = review_status_op
+            routes[f'{prefix}/confirm'] = review_confirm_op
+            routes[f'{prefix}/lookup'] = review_lookup_op
+        return routes
 
 
-def serve_practice(db_path, desk_id, port=8081):
+def serve_practice(db_path, desk_id, port=8081, teacher_base=None):
     with open_database(db_path) as db:
         init_loaded_offers(db)
         init_local_results(db)
+        init_practice_review(db)
     server = ThreadingHTTPServer(('127.0.0.1', port), PracticeRequestHandler)
     server.db_path = db_path
     server.desk_id = desk_id
+    server.teacher_base = teacher_base
     return server
 
 
@@ -107,8 +190,12 @@ def main():
     parser.add_argument('--db', required=True)
     parser.add_argument('--desk', default='desk-a')
     parser.add_argument('--port', type=int, default=8081)
+    parser.add_argument('--teacher-port', type=int, default=8080,
+                        help='教师台端口，用于从练习台发起双端校对确认')
     args = parser.parse_args()
-    with serve_practice(args.db, args.desk, args.port) as server:
+    teacher_base = f'http://127.0.0.1:{args.teacher_port}'
+    with serve_practice(args.db, args.desk, args.port,
+                        teacher_base=teacher_base) as server:
         print(f'Practice desk {args.desk}: http://127.0.0.1:{server.server_port}', flush=True)
         server.serve_forever()
 

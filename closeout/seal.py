@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from closeout.intake import collect_closeout_inputs
 from closeout.reconcile import reconcile_closeout
 from learners.progress import require_answered_attempt
+from review.model import CONFIRMED
+from review.teacher_store import find_session
 from teacher.status import reserve_number
 
 
@@ -40,6 +42,10 @@ def get_seal_record(db, attempt_id, request_id):
 def seal(db, attempt_id, request_id):
     with db:
         db.execute('BEGIN IMMEDIATE')
+        review = find_session(db, attempt_id)
+        if review is not None and review['state'] != CONFIRMED:
+            # 双端校对尚未定卷：正式答卷保持空白，不得收课。
+            raise FileExistsError('review_not_finalized')
         progress = require_answered_attempt(db, attempt_id)
         bound_number, original = _record(db, attempt_id)
         if bound_number is not None:
@@ -55,7 +61,19 @@ def seal(db, attempt_id, request_id):
             attempt = progress.attempt
             summary = LessonSummary(attempt_id, request_id, attempt.learner_id, attempt.edition_id,
                                     asdict(progress.answer), check.hints)
-            response = {'status': 'sealed', 'summary': asdict(summary)}
+            summary_document = asdict(summary)
+            if review is not None and review['state'] == CONFIRMED \
+                    and review['receipt'] is not None:
+                receipt = review['receipt']
+                if (receipt.get('attempt_id'), receipt.get('edition_id')) != (
+                        attempt_id, attempt.edition_id) or \
+                        receipt.get('answer_id') != progress.answer.answer_id:
+                    raise FileExistsError('confirmation_answer_mismatch')
+                # 原提示规则核齐后，附双端校对确认首执（多键名便于复领核对）。
+                summary_document['confirmation'] = receipt
+                summary_document['review'] = receipt
+                summary_document['confirm_receipt'] = receipt
+            response = {'status': 'sealed', 'summary': summary_document}
         db.execute('''INSERT INTO summaries VALUES (?, ?, ?)
             ON CONFLICT(attempt_id) DO UPDATE SET response = excluded.response''',
             (attempt_id, request_id, json.dumps(response, ensure_ascii=False)))

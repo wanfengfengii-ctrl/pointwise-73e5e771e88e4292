@@ -142,6 +142,9 @@ class ClassroomTest(TestCase):
     def open_teacher(self):
         client = PracticeClient(self.desk, self.relay.port)
         self.teacher = RunningServer(serve_teacher(self.teacher_path, client, 0))
+        # 练习台作为校对确认入口时，需要一条直达教师台的 HTTP 通道；
+        # 教师台 -> 练习台仍统一经过 relay，便于断联/丢应答演练。
+        self.practice.server.teacher_base = f'http://127.0.0.1:{self.teacher.port}'
 
     def restart(self):
         self.stop_teacher()

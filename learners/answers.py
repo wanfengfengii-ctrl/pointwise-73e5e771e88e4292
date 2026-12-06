@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from learners.attempts import get_attempt
 from lessons.catalog import get_edition
+from review.teacher_store import find_session
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,13 @@ def get_answer(db, attempt_id):
     return AnswerReceipt(attempt_id, edition_id, answer_id, bool(correct))
 
 
+def store_answer(db, receipt):
+    db.execute('INSERT INTO answers VALUES (?, ?, ?, ?)',
+               (receipt.attempt_id, receipt.edition_id, receipt.answer_id,
+                int(receipt.correct)))
+    return receipt
+
+
 def answer(db, attempt_id, answer_id):
     with db:
         db.execute('BEGIN IMMEDIATE')
@@ -38,10 +46,14 @@ def answer(db, attempt_id, answer_id):
             if answer_id != original.answer_id:
                 raise FileExistsError('answer_already_fixed')
             return original
+        # 开办了双端校对但确认尚未定卷的题次，不得用原 /answer 抢先交卷；
+        # 定卷由校对确认在同一事务内写入正式答卷。
+        review = find_session(db, attempt_id)
+        if review is not None and review['state'] == 'open':
+            raise FileExistsError('review_requires_confirmation')
         edition = get_edition(db, attempt.edition_id)
         if answer_id not in edition.answers:
             raise ValueError('answer_outside_edition')
         correct = answer_id == edition.correct
-        db.execute('INSERT INTO answers VALUES (?, ?, ?, ?)',
-                   (attempt_id, edition.edition_id, answer_id, int(correct)))
-        return AnswerReceipt(attempt_id, edition.edition_id, answer_id, correct)
+        return store_answer(db, AnswerReceipt(attempt_id, edition.edition_id,
+                                              answer_id, correct))
